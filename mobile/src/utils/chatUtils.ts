@@ -415,19 +415,72 @@ export function subscribeToAnnouncements(
  * Get all chats for a user (real-time).
  * Simplified version of the web's getUserChats for mobile.
  */
+/** Look up a chat participant's display name (Students/Teacher by doc id, email or uid). */
+async function lookupUserName(otherUserId: string): Promise<string> {
+  try {
+    // 1. Try Students by doc ID
+    const studentDoc = await getDoc(doc(db, 'Students', otherUserId));
+    if (studentDoc.exists()) {
+      const data = studentDoc.data();
+      const name = data?.name || data?.Name || '';
+      if (name) return name;
+    }
+    // 2. Try Teacher by doc ID
+    const teacherDoc = await getDoc(doc(db, 'Teacher', otherUserId));
+    if (teacherDoc.exists()) {
+      const data = teacherDoc.data();
+      const name = data?.name || data?.Name || '';
+      if (name) return name;
+    }
+    // 3. Try query Students by email/Gmail (the otherUserId might be an email)
+    if (otherUserId.includes('@')) {
+      const emailSnap = await getDocs(query(
+        collection(db, 'Students'),
+        where('Gmail', '==', otherUserId.toLowerCase())
+      ));
+      if (!emailSnap.empty) {
+        const data = emailSnap.docs[0].data();
+        const name = data?.name || data?.Name || '';
+        if (name) return name;
+      }
+    }
+    // 4. Try query Students by uid field
+    const uidSnap = await getDocs(query(collection(db, 'Students'), where('uid', '==', otherUserId)));
+    if (!uidSnap.empty) {
+      const data = uidSnap.docs[0].data();
+      return data?.name || data?.Name || '';
+    }
+  } catch (e) {
+    Logger.warn(TAG, `Could not resolve name for user ${otherUserId}`, e);
+  }
+  return '';
+}
+
+export interface ChatListMeta {
+  /** True once every listener has an answer from the server (not just the local cache). */
+  synced: boolean;
+}
+
 export function getUserChats(
   userId: string,
   userEmail: string,
   userRole: string,
-  callback: (chats: any[]) => void
+  callback: (chats: any[], meta: ChatListMeta) => void
 ): Unsubscribe {
   Logger.info(TAG, `Getting chats for ${userId} (role: ${userRole})`);
 
   const chatsRef = collection(db, 'chats');
-  const all = new Map<string, any>();
   const unsubscribers: Unsubscribe[] = [];
-
   const isAdmin = userRole?.toLowerCase() === 'admin';
+  let stopped = false;
+
+  // Names rarely change: resolve each participant once per subscription instead of
+  // re-reading up to four documents per chat on every snapshot.
+  const nameCache = new Map<string, Promise<string>>();
+  const resolveName = (id: string) => {
+    if (!nameCache.has(id)) nameCache.set(id, lookupUserName(id));
+    return nameCache.get(id)!;
+  };
 
   const prepareChat = async (docSnapshot: any) => {
     const chatData = docSnapshot.data();
@@ -435,54 +488,8 @@ export function getUserChats(
     const otherUserId = participants.find((id: string) => id !== userId && id !== 'admin')
       || participants.find((id: string) => id !== userId);
 
-    let otherUserName = '';
     const courseName = chatData.name || '';
-
-    // Try to resolve the other user's name
-    if (otherUserId && otherUserId !== 'admin') {
-      try {
-        // 1. Try Students by doc ID
-        const studentDoc = await getDoc(doc(db, 'Students', otherUserId));
-        if (studentDoc.exists()) {
-          const data = studentDoc.data();
-          otherUserName = data?.name || data?.Name || '';
-        }
-        // 2. Try Teacher by doc ID
-        if (!otherUserName) {
-          const teacherDoc = await getDoc(doc(db, 'Teacher', otherUserId));
-          if (teacherDoc.exists()) {
-            const data = teacherDoc.data();
-            otherUserName = data?.name || data?.Name || '';
-          }
-        }
-        // 3. Try query Students by email/Gmail (the otherUserId might be an email)
-        if (!otherUserName && otherUserId.includes('@')) {
-          const emailQuery = query(
-            collection(db, 'Students'),
-            where('Gmail', '==', otherUserId.toLowerCase())
-          );
-          const emailSnap = await getDocs(emailQuery);
-          if (!emailSnap.empty) {
-            const data = emailSnap.docs[0].data();
-            otherUserName = data?.name || data?.Name || '';
-          }
-        }
-        // 4. Try query Students by uid field
-        if (!otherUserName) {
-          const uidQuery = query(
-            collection(db, 'Students'),
-            where('uid', '==', otherUserId)
-          );
-          const uidSnap = await getDocs(uidQuery);
-          if (!uidSnap.empty) {
-            const data = uidSnap.docs[0].data();
-            otherUserName = data?.name || data?.Name || '';
-          }
-        }
-      } catch (e) {
-        Logger.warn(TAG, `Could not resolve name for user ${otherUserId}`, e);
-      }
-    }
+    const otherUserName = otherUserId && otherUserId !== 'admin' ? await resolveName(otherUserId) : '';
 
     // Always show the resolved name as title; use course name as subtitle
     const displayTitle = otherUserName || courseName || 'Chat';
@@ -497,7 +504,16 @@ export function getUserChats(
     };
   };
 
+  // Each listener keeps its own result. A listener's first snapshot can come from the
+  // local cache (often empty) before the server answers, so the list only counts as
+  // final ("synced") once every listener has heard from the server.
+  type ListenerState = { chats: Map<string, any>; received: boolean; synced: boolean; seq: number };
+  const listeners: ListenerState[] = [];
+
   const emit = () => {
+    if (stopped) return;
+    const all = new Map<string, any>();
+    listeners.forEach(l => l.chats.forEach((chat, id) => all.set(id, chat)));
     let items = Array.from(all.values());
     // Hide chats hidden for this user (unless admin)
     if (!isAdmin) {
@@ -512,31 +528,46 @@ export function getUserChats(
       const bTime = b.lastMessageTime?.getTime?.() || 0;
       return bTime - aTime;
     });
-    callback(items);
+    callback(items, { synced: listeners.every(l => l.synced) });
+  };
+
+  const listen = (q: any) => {
+    const state: ListenerState = { chats: new Map(), received: false, synced: false, seq: 0 };
+    listeners.push(state);
+    const unsub = onSnapshot(q, { includeMetadataChanges: true }, async (snapshot: any) => {
+      const fromServer = !snapshot.metadata.fromCache;
+      // Metadata-only updates (e.g. a pending write confirmed) change nothing we show,
+      // unless this is the first answer or the server has just confirmed the data.
+      const matters = !state.received || (fromServer && !state.synced) || snapshot.docChanges().length > 0;
+      if (!matters) return;
+
+      const seq = ++state.seq;
+      const prepared = await Promise.all(snapshot.docs.map(prepareChat));
+      // A newer snapshot arrived while names were resolving: let that one win.
+      if (stopped || seq !== state.seq) return;
+
+      state.chats = new Map(prepared.map(c => [c.id, c] as [string, any]));
+      state.received = true;
+      if (fromServer) state.synced = true;
+      emit();
+    }, (error: any) => {
+      Logger.error(TAG, 'Chat list listener failed', error);
+      state.synced = true; // stop waiting; show whatever we have
+      emit();
+    });
+    unsubscribers.push(unsub);
   };
 
   // Primary query: chats where user is a participant
-  const primaryQuery = query(chatsRef, where('users', 'array-contains', userId));
-  const primaryUnsub = onSnapshot(primaryQuery, async (snapshot) => {
-    for (const docSnapshot of snapshot.docs) {
-      all.set(docSnapshot.id, await prepareChat(docSnapshot));
-    }
-    emit();
-  });
-  unsubscribers.push(primaryUnsub);
+  listen(query(chatsRef, where('users', 'array-contains', userId)));
 
   // Admin: subscribe to ALL chats
   if (isAdmin) {
-    const adminUnsub = onSnapshot(query(chatsRef), async (snapshot) => {
-      for (const docSnapshot of snapshot.docs) {
-        all.set(docSnapshot.id, await prepareChat(docSnapshot));
-      }
-      emit();
-    });
-    unsubscribers.push(adminUnsub);
+    listen(query(chatsRef));
   }
 
   return () => {
+    stopped = true;
     unsubscribers.forEach(unsub => unsub());
   };
 }

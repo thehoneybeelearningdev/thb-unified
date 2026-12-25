@@ -8,6 +8,14 @@ const bcrypt = require("bcryptjs");
 // Add at the top with other imports
 const crypto = require("crypto");
 
+// Session cookie domain. Production default is the shared parent domain so the
+// cookie works across thehoneybeelearning.in subdomains. Set COOKIE_DOMAIN= (empty)
+// locally, because browsers reject a .thehoneybeelearning.in cookie on localhost.
+const cookieDomain = () => {
+  const d = process.env.COOKIE_DOMAIN === undefined ? ".thehoneybeelearning.in" : process.env.COOKIE_DOMAIN;
+  return d ? { domain: d } : {};
+};
+
 // Add rate limiting for forgot password
 const forgotPasswordAttempts = new Map();
 
@@ -119,8 +127,17 @@ const handleEmailRegister = async (req, res) => {
 // Main function that handles Google login authentication
 const handleGoogleLogin = async (req, res) => {
   const { idToken, name: nameFromFrontend } = req.body;
+  let decoded;
   try {
-    const decoded = await auth.verifyIdToken(idToken);
+    decoded = await auth.verifyIdToken(idToken);
+  } catch (err) {
+    console.error("[Login] ID token verification failed:", err.message);
+    return res.status(401).json({
+      error: "Invalid token. Verification failed.",
+      details: err.message,
+    });
+  }
+  try {
     const email = decoded.email.trim().toLowerCase();
     // Prefer name from frontend, fallback to token/displayName
     const name = nameFromFrontend || decoded.name || decoded.displayName;
@@ -139,16 +156,19 @@ const handleGoogleLogin = async (req, res) => {
       httpOnly: true,
       secure: true,     // HTTPS required
       sameSite: 'None', // Capital N
-      domain: '.thehoneybeelearning.in', // note leading dot
+      ...cookieDomain(),
       path: '/',
     });
-    
+
 
     // Return the final role and name to the frontend
     res.json({ role, name });
   } catch (err) {
-    res.status(401).json({
-      error: "Invalid token. Verification failed.",
+    // The token was valid; the failure is on our side (usually Firestore or
+    // Firebase Admin credentials). Don't report it as a bad token.
+    console.error("[Login] Server error after token verification:", err.message);
+    res.status(500).json({
+      error: "Login failed on the server. Please try again later.",
       details: err.message,
     });
   }
@@ -211,7 +231,7 @@ const teacherLogin = async (req, res) => {
       httpOnly: true,
       secure: true,     // HTTPS required
       sameSite: 'None', // Capital N
-      domain: '.thehoneybeelearning.in', // note leading dot
+      ...cookieDomain(),
       path: '/',
     });
     
@@ -232,7 +252,7 @@ const logout = (req, res) => {
     httpOnly: true,
     secure: true,
     sameSite: "None",
-   domain: ".thehoneybeelearning.in",
+    ...cookieDomain(),
   });
   
   res.json({ message: "Logged out" });
@@ -364,4 +384,5 @@ module.exports = {
   teacherLogin,
   teacherExists,
   forgotPassword,
+  cookieDomain,
 };

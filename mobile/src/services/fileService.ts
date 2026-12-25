@@ -105,7 +105,10 @@ export const fileService = {
     });
 
     if (!response.ok) {
-      throw new Error('Delete failed');
+      // Pass the server's reason through (e.g. "You can only delete files in your own batches and chats")
+      let reason = 'Delete failed';
+      try { reason = (await response.json())?.error || reason; } catch {}
+      throw new Error(reason);
     }
 
     return response.json();

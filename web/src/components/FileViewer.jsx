@@ -250,7 +250,8 @@ const FileViewer = ({ batchId, privateChatId, onFileDeleted, onFileCountUpdate }
                     </button>
                   </>)}
 
-                  {(userRole === 'Admin') && (
+                  {/* Teachers can delete files in their own batches/chats (enforced by the backend) */}
+                  {(userRole === 'Admin' || userRole === 'Teacher') && (
                   <>
                     <button className="action-btn delete-btn" onClick={() => handleDelete(file.fileId, file.originalName || file.filename)} title="Delete file">
                       <Trash2 size={16} />

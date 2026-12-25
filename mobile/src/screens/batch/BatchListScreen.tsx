@@ -28,6 +28,10 @@ export default function BatchListScreen({ navigation }: any) {
   const [teachers, setTeachers] = useState<any[]>([]);
   const [courses, setCourses] = useState<any[]>([]);
   const [myStudentDocId, setMyStudentDocId] = useState<string | null>(null);
+  // Batches can only be filtered correctly once these are known; until then the list
+  // would come out empty and flash "No batches".
+  const [teachersLoaded, setTeachersLoaded] = useState(false);
+  const [studentIdResolved, setStudentIdResolved] = useState(false);
   const [batchUnreadCounts, setBatchUnreadCounts] = useState<Record<string, number>>({});
   const [students, setStudents] = useState<any[]>([]);
 
@@ -41,6 +45,8 @@ export default function BatchListScreen({ navigation }: any) {
         email: d.data().Gmail || d.data().email || '',
         ...d.data(),
       })));
+      // An empty answer from the local cache doesn't count; wait for the server
+      if (!snapshot.metadata.fromCache || !snapshot.empty) setTeachersLoaded(true);
     });
     return () => unsub();
   }, []);
@@ -102,13 +108,27 @@ export default function BatchListScreen({ navigation }: any) {
         } catch {}
       }
     };
-    resolve();
+    resolve().finally(() => setStudentIdResolved(true));
   }, [currentUser, userRole]);
+
+  // Safety net: never keep the shimmer forever (e.g. offline or role lookup failed)
+  useEffect(() => {
+    const t = setTimeout(() => setLoading(false), 15000);
+    return () => clearTimeout(t);
+  }, []);
 
   // Fetch batches with role-aware filtering
   useEffect(() => {
+    const role = (userRole || '').toLowerCase();
+    // Wait until we know who the user is and have what the filter needs; filtering
+    // earlier hides every batch and shows "No batches" for a moment.
+    const ready = !!currentUser && !!role
+      && (role !== 'teacher' || teachersLoaded)
+      && (role !== 'student' || studentIdResolved);
+    if (!ready) return;
+
     const batchesQuery = query(collection(db, 'batches'), where('status', '==', 'active'));
-    const unsub = onSnapshot(batchesQuery, (snapshot) => {
+    const unsub = onSnapshot(batchesQuery, { includeMetadataChanges: true }, (snapshot) => {
       const batchesData = snapshot.docs.map(d => {
         const data = d.data();
         const teacherInfo = teachers.find(t => t.id === data.teacherId);
@@ -151,16 +171,14 @@ export default function BatchListScreen({ navigation }: any) {
         return false;
       });
 
+      // An empty answer from the local cache may be incomplete; wait for the server
+      if (snapshot.metadata.fromCache && visible.length === 0) return;
       setBatches(visible);
-      if (visible.length > 0) {
-        setLoading(false);
-      } else {
-        setTimeout(() => setLoading(false), 800);
-      }
+      setLoading(false);
     });
 
     return () => unsub();
-  }, [teachers, courses, currentUser, userRole, myStudentDocId]);
+  }, [teachers, courses, currentUser, userRole, myStudentDocId, teachersLoaded, studentIdResolved]);
 
   // Unread counts for batches
   useEffect(() => {

@@ -24,7 +24,10 @@ const uploadFile = async (req, res) => {
       return res.status(400).json({ error: 'No file uploaded' });
     }
 
-    const { batchId, description, uploadedBy, uploadedByRole, userName } = req.body; // Add userName here
+    const { batchId, description, uploadedBy: uploadedByFromClient, uploadedByRole, userName } = req.body;
+    // Record the uploader from the verified login, not from the request body: permission
+    // checks compare this to the user's email, and the website used to send a display name.
+    const uploadedBy = String(req.user?.email || uploadedByFromClient || '').toLowerCase();
     const filename = req.file.originalname;
     const fileBuffer = req.file.buffer;
     const fileSize = req.file.size;
@@ -41,7 +44,7 @@ const uploadFile = async (req, res) => {
       filename: filename,
       uploadedBy: uploadedBy,
       uploadedByRole: uploadedByRole,
-      uploadedByName: userName ,
+      uploadedByName: userName || uploadedByFromClient || uploadedBy,
       batchId: batchId,
       uploadDate: new Date(),
       fileSize: fileSize,
@@ -537,29 +540,116 @@ const deleteFile = async (req, res) => {
     // Check if user has permission to delete this file
     const userEmail = (req.user.email || '').toLowerCase();
     const userRole = req.userRole;
-    
+
     if (userRole !== 'admin' && userRole !== 'teacher') {
       return res.status(403).json({ error: 'Insufficient permissions' });
     }
 
-    // If user is teacher, check if they uploaded the file or are admin
-    if (userRole === 'teacher' && file.metadata.uploadedBy !== userEmail) {
-      return res.status(403).json({ error: 'Can only delete your own files' });
+    // Teachers may delete their own uploads, and any file in a batch they teach
+    // or a private chat they are part of.
+    const containerId = file.metadata?.batchId;
+    if (userRole === 'teacher') {
+      const isUploader = String(file.metadata?.uploadedBy || '').toLowerCase() === userEmail;
+      if (!isUploader && !(await teacherManagesContainer(req.user, containerId))) {
+        return res.status(403).json({ error: 'You can only delete files in your own batches and chats' });
+      }
     }
 
-    // Delete the file from GridFS
+    // Delete the file from GridFS (permanent)
     await bucket.delete(fileIdObj);
+
+    // Chat messages that used this file now point at nothing: turn them into a placeholder.
+    // The file is already gone, so a failure here must not report the delete as failed.
+    let messagesUpdated = 0;
+    try {
+      messagesUpdated = await markChatMediaDeleted(containerId, fileId);
+    } catch (err) {
+      console.error(`[deleteFile] File ${fileId} deleted, but updating chat messages failed:`, err.message);
+    }
 
     res.json({
       message: 'File deleted successfully',
       fileId: fileId,
-      filename: file.filename
+      filename: file.filename,
+      messagesUpdated
     });
 
   } catch (error) {
     res.status(500).json({ error: 'Failed to delete file' });
   }
 };
+
+// All the ids a teacher can appear under in batches and chats: auth uid, email,
+// Teacher document id and the Teacher document's uid field. Lowercased for comparison.
+async function getTeacherIdentifiers(user) {
+  const { db: firebaseDb } = require('../config/firebaseAdmin');
+  const email = String(user?.email || '').toLowerCase();
+  const ids = new Set([user?.uid, email].filter(Boolean));
+  if (email) {
+    const snaps = await Promise.all([
+      firebaseDb.collection('Teacher').where('Gmail', '==', email).get(),
+      firebaseDb.collection('Teacher').where('email', '==', email).get(),
+    ]);
+    snaps.forEach(snap => snap.docs.forEach(d => {
+      ids.add(d.id);
+      if (d.data()?.uid) ids.add(d.data().uid);
+    }));
+  }
+  return new Set([...ids].map(v => String(v).toLowerCase()));
+}
+
+// True when the teacher teaches this batch, or is a participant of this private chat.
+// A file's batchId holds either a batch id or a private chat id.
+async function teacherManagesContainer(user, containerId) {
+  if (!containerId) return false;
+  const { db: firebaseDb } = require('../config/firebaseAdmin');
+  const ids = await getTeacherIdentifiers(user);
+  const isMe = v => v != null && v !== '' && ids.has(String(v).toLowerCase());
+
+  const [batchDoc, chatDoc] = await Promise.all([
+    firebaseDb.collection('batches').doc(String(containerId)).get(),
+    firebaseDb.collection('chats').doc(String(containerId)).get(),
+  ]);
+  if (batchDoc.exists) {
+    const b = batchDoc.data() || {};
+    if ([b.teacherId, b.teacherUid, b.teacherEmail].some(isMe)) return true;
+  }
+  if (chatDoc.exists) {
+    const c = chatDoc.data() || {};
+    const users = Array.isArray(c.users) ? c.users : [];
+    if (users.some(isMe) || isMe(c.teacherId)) return true;
+  }
+  return false;
+}
+
+// Replace chat messages that carried this file with a "media deleted" placeholder,
+// in both private chats and batch chats. Returns how many messages were updated.
+async function markChatMediaDeleted(containerId, fileId) {
+  if (!containerId) return 0;
+  const { db: firebaseDb } = require('../config/firebaseAdmin');
+  const placeholder = {
+    text: '🚫 This media was deleted',
+    messageType: 'deleted',
+    deletedForEveryone: true,
+    mediaDeleted: true,
+    fileId: '',
+    fileName: '',
+    fileUrl: '',
+    mimeType: '',
+    fileSize: 0,
+  };
+  let updated = 0;
+  for (const parent of ['chats', 'batches']) {
+    const snap = await firebaseDb.collection(parent).doc(String(containerId))
+      .collection('messages').where('fileId', '==', String(fileId)).get();
+    if (snap.empty) continue;
+    const writes = firebaseDb.batch();
+    snap.docs.forEach(d => writes.update(d.ref, placeholder));
+    await writes.commit();
+    updated += snap.size;
+  }
+  return updated;
+}
 
 // Get available batches (static list)
 const getAvailableBatches = async (req, res) => {

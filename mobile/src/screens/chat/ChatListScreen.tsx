@@ -25,32 +25,43 @@ export default function ChatListScreen({ navigation }: any) {
   const [searchTerm, setSearchTerm] = useState('');
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [refreshKey, setRefreshKey] = useState(0);
   const [unreadCounts, setUnreadCounts] = useState<Record<string, number>>({});
   const prevUnreadRef = useRef<Record<string, number>>({});
   const [paymentStatuses, setPaymentStatuses] = useState<Record<string, { status: string; updatedAt: Date | null }>>({});
 
-  // Subscribe to chats
+  // Subscribe to chats (refreshKey re-subscribes on pull-to-refresh)
   useEffect(() => {
     if (!currentUser?.uid || !userRole) return;
+
+    // Safety net: if the server never answers (e.g. offline), stop waiting and show what we have.
+    const fallback = setTimeout(() => {
+      setLoading(false);
+      setRefreshing(false);
+    }, 15000);
 
     const unsubscribe = getUserChats(
       currentUser.uid,
       currentUser.email || '',
       userRole,
-      (userChats) => {
+      (userChats, { synced }) => {
+        // An early answer from the local cache can be empty even though the user has chats.
+        // Keep the shimmer until the server confirms, instead of flashing "No Chats Yet".
+        if (!synced && userChats.length === 0) return;
         setChats(userChats);
-        if (userChats.length > 0) {
-          setLoading(false);
-        } else {
-          // Delay dropping the shimmer to give server fetch a chance if local cache was empty
-          setTimeout(() => setLoading(false), 800);
+        setLoading(false);
+        if (synced) {
+          setRefreshing(false);
+          clearTimeout(fallback);
         }
-        setRefreshing(false);
       }
     );
 
-    return () => unsubscribe();
-  }, [currentUser, userRole]);
+    return () => {
+      clearTimeout(fallback);
+      unsubscribe();
+    };
+  }, [currentUser, userRole, refreshKey]);
 
   // Subscribe to unread counts for each chat & trigger local notifications
   useEffect(() => {
@@ -245,7 +256,11 @@ export default function ChatListScreen({ navigation }: any) {
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
-            onRefresh={() => setRefreshing(true)}
+            onRefresh={() => {
+              // Actually reload: re-subscribe so the list is fetched from the server again
+              setRefreshing(true);
+              setRefreshKey(k => k + 1);
+            }}
             colors={[COLORS.primary]}
             tintColor={COLORS.primary}
           />

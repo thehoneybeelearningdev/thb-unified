@@ -1388,6 +1388,7 @@ function startChatNotificationListeners() {
     attachedChatListeners.add(chatId);
 
     adminDb.collection('chats').doc(chatId).collection('messages')
+      .where('timestamp', '>=', new Date(serverStartTime))
       .onSnapshot((msgSnap) => {
         msgSnap.docChanges().forEach(async (msgChange) => {
           if (msgChange.type !== 'added') return;
@@ -1460,6 +1461,7 @@ function startChatNotificationListeners() {
     attachedBatchListeners.add(batchId);
 
     adminDb.collection('batches').doc(batchId).collection('messages')
+      .where('timestamp', '>=', new Date(serverStartTime))
       .onSnapshot((msgSnap) => {
         msgSnap.docChanges().forEach(async (msgChange) => {
           if (msgChange.type !== 'added') return;

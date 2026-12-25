@@ -105,8 +105,8 @@ export default function FileViewerScreen({ route, navigation }: any) {
             await fileService.deleteFile(file.fileId);
             setFiles(prev => prev.filter(f => f.fileId !== file.fileId));
             Toast.show({ type: 'success', text1: 'File deleted' });
-          } catch {
-            Toast.show({ type: 'error', text1: 'Failed to delete file' });
+          } catch (e: any) {
+            Toast.show({ type: 'error', text1: 'Failed to delete file', text2: e?.message });
           }
         },
       },

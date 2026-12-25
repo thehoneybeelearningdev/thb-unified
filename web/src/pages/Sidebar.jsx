@@ -16,6 +16,10 @@ const Sidebar = ({ currentView, setCurrentView, setActiveChat, setShowProfileSet
     const [teachers, setTeachers] = useState([]);
     const [courses, setCourses] = useState([]);
     const [myStudentDocId, setMyStudentDocId] = useState(null);
+    // Batches can only be filtered correctly once these are known; until then the list
+    // would come out empty and flash "No batches assigned".
+    const [teachersLoaded, setTeachersLoaded] = useState(false);
+    const [studentIdResolved, setStudentIdResolved] = useState(false);
     const [allUsers, setAllUsers] = useState([]);
     const [dmNameByUserId, setDmNameByUserId] = useState({});
 
@@ -429,6 +433,8 @@ const Sidebar = ({ currentView, setCurrentView, setActiveChat, setShowProfileSet
                 ...doc.data()
             }));
             setTeachers(teachersData);
+            // An empty answer from the local cache doesn't count; wait for the server
+            if (!snapshot.metadata.fromCache || !snapshot.empty) setTeachersLoaded(true);
         });
         return () => unsubscribe();
     }, []);
@@ -464,8 +470,18 @@ const Sidebar = ({ currentView, setCurrentView, setActiveChat, setShowProfileSet
     // Effect to fetch batches and resolve names
     useEffect(() => {
         setBatchesLoading(true);
+        // Safety net: never show "Loading..." forever (e.g. offline or role lookup failed)
+        const fallback = setTimeout(() => setBatchesLoading(false), 15000);
+        const role = (userRole || '').toLowerCase();
+        // Wait until we know who the user is and have what the filter needs; filtering
+        // earlier hides every batch and shows "No batches assigned" for a moment.
+        const ready = !!currentUser && !!role
+            && (role !== 'teacher' || teachersLoaded)
+            && (role !== 'student' || studentIdResolved);
+        if (!ready) return () => clearTimeout(fallback);
+
         const batchesQuery = query(collection(db, 'batches'), where('status', '==', 'active'));
-        const unsubscribe = onSnapshot(batchesQuery, (snapshot) => {
+        const unsubscribe = onSnapshot(batchesQuery, { includeMetadataChanges: true }, (snapshot) => {
             const batchesData = snapshot.docs.map(doc => {
                 const data = doc.data();
                 // Find the teacher's name using the teacherId
@@ -556,11 +572,17 @@ const Sidebar = ({ currentView, setCurrentView, setActiveChat, setShowProfileSet
                 }
                 return false;
             });
+            // An empty answer from the local cache may be incomplete; wait for the server
+            if (snapshot.metadata.fromCache && visibleBatches.length === 0) return;
             setBatches(visibleBatches);
             setBatchesLoading(false);
+            clearTimeout(fallback);
         });
-        return () => unsubscribe();
-    }, [teachers, courses, currentUser, userRole, myStudentDocId]); // Rerun when deps change
+        return () => {
+            clearTimeout(fallback);
+            unsubscribe();
+        };
+    }, [teachers, courses, currentUser, userRole, myStudentDocId, teachersLoaded, studentIdResolved]); // Rerun when deps change
     
     // Resolve current user's Students doc id to support batches storing doc ids
     useEffect(() => {
@@ -603,12 +625,15 @@ const Sidebar = ({ currentView, setCurrentView, setActiveChat, setShowProfileSet
                 setMyStudentDocId(resolvedId);
             } catch (error) {
                 setMyStudentDocId(null);
+            } finally {
+                setStudentIdResolved(true);
             }
         };
         if (currentUser) {
             resolveStudentDocId();
         } else {
             setMyStudentDocId(null);
+            setStudentIdResolved(false);
         }
     }, [currentUser]);
     
@@ -665,12 +690,22 @@ const Sidebar = ({ currentView, setCurrentView, setActiveChat, setShowProfileSet
         if (!currentUser) return;
 
         setChatsLoading(true);
-        const unsubscribe = getUserChats(currentUser.uid, (userChats) => {
+        // Safety net: if the server never answers (e.g. offline), stop waiting
+        const fallback = setTimeout(() => setChatsLoading(false), 15000);
+        const unsubscribe = getUserChats(currentUser.uid, (userChats, meta) => {
             setChats(userChats);
-            setChatsLoading(false);
+            // Early answers can be empty or partial (local cache, listeners still starting).
+            // Only say "No chats found" once every listener has heard from the server.
+            if (meta?.synced) {
+                setChatsLoading(false);
+                clearTimeout(fallback);
+            }
         }, currentUser.email || currentUser.Gmail || '');
 
-        return () => unsubscribe && unsubscribe();
+        return () => {
+            clearTimeout(fallback);
+            unsubscribe && unsubscribe();
+        };
     }, [currentUser]);
 
     // Get assigned private chats (only show chats created through admin assignment)
@@ -887,7 +922,8 @@ const Sidebar = ({ currentView, setCurrentView, setActiveChat, setShowProfileSet
                     
                     {currentView === 'private-chat' && (
                         <>
-                            {chatsLoading ? (
+                            {/* Show chats as soon as some arrive; spinner only while there's nothing yet */}
+                            {chatsLoading && filteredGroupChats.length === 0 && filteredAssignedChats.length === 0 ? (
                                 <LoadingSpinner />
                             ) : (
                                 <>
@@ -937,7 +973,7 @@ const Sidebar = ({ currentView, setCurrentView, setActiveChat, setShowProfileSet
                                         );
                                     })}
                                     
-                                    {filteredGroupChats.length === 0 && filteredAssignedChats.length === 0 && (
+                                    {!chatsLoading && filteredGroupChats.length === 0 && filteredAssignedChats.length === 0 && (
                                         <div className="empty-state">No chats found</div>
                                     )}
                                 </>

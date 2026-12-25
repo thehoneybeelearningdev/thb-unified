@@ -283,7 +283,7 @@ export default function BatchChatScreen({ route, navigation }: any) {
               <View style={styles.deletedMessage}>
                 <Ionicons name="ban-outline" size={14} color={isYou ? 'rgba(255,255,255,0.6)' : COLORS.textTertiary} />
                 <Text style={[styles.deletedText, isYou ? styles.deletedTextSent : styles.deletedTextReceived]}>
-                  This message was deleted
+                  {item.mediaDeleted ? 'This media was deleted' : 'This message was deleted'}
                 </Text>
               </View>
             ) : (

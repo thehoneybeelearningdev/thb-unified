@@ -4,7 +4,7 @@ const express = require('express');
 
 // Import our authentication controller functions
 // Controllers contain the actual logic for handling requests (like login processing)
-const { handleGoogleLogin, logout, getUserRoleAndName, handleEmailRegister, setTeacherPassword, teacherLogin, teacherExists, forgotPassword } = require('../controllers/authController');
+const { handleGoogleLogin, logout, getUserRoleAndName, handleEmailRegister, setTeacherPassword, teacherLogin, teacherExists, forgotPassword, cookieDomain } = require('../controllers/authController');
 
 // Import middleware for session verification
 const verifySessionCookie = require('../middleware/authMiddleware');
@@ -92,7 +92,7 @@ router.post('/delete-account', verifySessionCookie, async (req, res) => {
       httpOnly: true,
       secure: true,
       sameSite: "None",
-      domain: ".thehoneybeelearning.in",
+      ...cookieDomain(),
     });
 
     res.json({ success: true, message: 'Account deleted successfully' });

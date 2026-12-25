@@ -158,9 +158,24 @@ export const subscribeToMessages = (chatId, callback) => {
 export const getUserChats = (userId, callback, currentUserEmail) => {
   try {
     const chatsRef = collection(db, 'chats');
-    const all = new Map();
     let isAdminUser = false;
     const unsubscribers = [];
+    let stopped = false;
+
+    // Keep a listener's unsubscribe; if we were already cleaned up (component unmounted
+    // while setup was still awaiting), stop it right away instead of leaking it.
+    const track = (unsub) => {
+      if (stopped) unsub();
+      else unsubscribers.push(unsub);
+    };
+
+    // Each chat listener keeps its own result, so one listener's update can't wipe chats
+    // another listener found. A listener's first snapshot can come from the local cache
+    // (often empty) before the server answers, and the listeners start at different times,
+    // so the list only counts as final ("synced") once setup has finished and every
+    // listener has heard from the server.
+    const listenerStates = [];
+    let setupDone = false;
 
     // Check if user is admin by role first
     const checkAdminRole = async () => {
@@ -175,16 +190,16 @@ export const getUserChats = (userId, callback, currentUserEmail) => {
           }
         }
       } catch { /* noop */ }
-      
+
       // Additional fallbacks: dedicated admin collections
       const adminCollections = ['Admins', 'Admin', 'administrators', 'adminUsers'];
       try {
         for (const coll of adminCollections) {
           const byUid = await getDocs(query(collection(db, coll), where('uid', '==', userId)));
           const byEmail = currentUserEmail ? await getDocs(query(collection(db, coll), where('email', '==', currentUserEmail))) : { empty: true, docs: [] };
-          if ((byUid && !byUid.empty) || (byEmail && !byEmail.empty)) { 
-            isAdminUser = true; 
-            break; 
+          if ((byUid && !byUid.empty) || (byEmail && !byEmail.empty)) {
+            isAdminUser = true;
+            break;
           }
         }
       } catch { /* noop */ }
@@ -199,11 +214,18 @@ export const getUserChats = (userId, callback, currentUserEmail) => {
           }
         }
       } catch { /* noop */ }
-      
+
       // Also check if userId is literally 'admin'
       if (userId === 'admin') {
         isAdminUser = true;
       }
+    };
+
+    // Other users' profiles rarely change: read each once per subscription
+    const userDocCache = new Map();
+    const getUserDocCached = (id) => {
+      if (!userDocCache.has(id)) userDocCache.set(id, getDoc(doc(db, 'users', id)).catch(() => null));
+      return userDocCache.get(id);
     };
 
     const prepareStandard = async (docSnapshot) => {
@@ -212,8 +234,8 @@ export const getUserChats = (userId, callback, currentUserEmail) => {
       const otherUserId = participants.find(id => id !== userId && id !== 'admin') || participants.find(id => id !== userId);
       let otherUserData = { displayName: 'Unknown User' };
       if (otherUserId) {
-        const userDoc = await getDoc(doc(db, 'users', otherUserId));
-        otherUserData = userDoc.exists() ? userDoc.data() : otherUserData;
+        const userDoc = await getUserDocCached(otherUserId);
+        otherUserData = userDoc && userDoc.exists() ? userDoc.data() : otherUserData;
       }
       const unreadCount = chatData.unreadCount && chatData.unreadCount[userId] ? chatData.unreadCount[userId] : 0;
       const usersAugmented = Array.isArray(chatData.users)
@@ -234,9 +256,12 @@ export const getUserChats = (userId, callback, currentUserEmail) => {
       };
     };
 
-    // Emit items as-is. The map 'all' is already keyed by chat doc id,
-    // so we won't get duplicate documents. Admins should see all chats.
+    // Merge every listener's chats (keyed by chat doc id, so no duplicates) and emit.
+    // Admins should see all chats.
     const emitWithDedupe = () => {
+      if (stopped) return;
+      const all = new Map();
+      listenerStates.forEach(s => s.chats.forEach((chat, id) => all.set(id, chat)));
       let items = Array.from(all.values());
       // Hide chats explicitly marked for the current user, unless the user is admin
       if (!isAdminUser) {
@@ -245,7 +270,37 @@ export const getUserChats = (userId, callback, currentUserEmail) => {
           return !hiddenList.includes(userId);
         });
       }
-      callback(items);
+      const synced = setupDone && listenerStates.every(s => s.synced);
+      callback(items, { synced });
+    };
+
+    // Subscribe to a chats query. prepareDoc turns one chat doc into a list item.
+    const listenChats = (q, prepareDoc = prepareStandard) => {
+      if (stopped) return;
+      const state = { chats: new Map(), received: false, synced: false, seq: 0 };
+      listenerStates.push(state);
+      const unsub = onSnapshot(q, { includeMetadataChanges: true }, async (snapshot) => {
+        const fromServer = !snapshot.metadata.fromCache;
+        // Metadata-only updates change nothing we show, unless this is the first answer
+        // or the server has just confirmed the data.
+        const matters = !state.received || (fromServer && !state.synced) || snapshot.docChanges().length > 0;
+        if (!matters) return;
+
+        const seq = ++state.seq;
+        const prepared = await Promise.all(snapshot.docs.map(prepareDoc));
+        // A newer snapshot arrived while this one was being prepared: let that one win
+        if (stopped || seq !== state.seq) return;
+
+        state.chats = new Map(prepared.map(item => [item.id, item]));
+        state.received = true;
+        if (fromServer) state.synced = true;
+        emitWithDedupe();
+      }, () => {
+        // Query failed (e.g. permissions): stop waiting on it
+        state.synced = true;
+        emitWithDedupe();
+      });
+      track(unsub);
     };
 
     // Teacher fallback: find teacher doc and ensure chats exist + include additional variants
@@ -271,13 +326,14 @@ export const getUserChats = (userId, callback, currentUserEmail) => {
 
       // Backfill from chatAssignments to guarantee chat docs exist
       const ensureFromAssignments = (teacherIdentifier) => {
+        if (stopped) return;
         const assignRef = collection(db, 'chatAssignments');
         const qa = query(assignRef, where('teacherId', '==', teacherIdentifier));
         const unsubA = onSnapshot(qa, async (snapshot) => {
           for (const d of snapshot.docs) {
             const a = d.data();
             if (!a.studentId) continue;
-            
+
             // If chat doesn't exist, create it
             if (!a.chatId) {
               const chatId = await createChatDocument(a.studentId, teacherUid, a.course || '');
@@ -288,58 +344,44 @@ export const getUserChats = (userId, callback, currentUserEmail) => {
             }
           }
         });
-        unsubscribers.push(unsubA);
+        track(unsubA);
       };
       ensureFromAssignments(teacherUid);
       if (teacherDocId !== teacherUid) ensureFromAssignments(teacherDocId);
 
       // Legacy chats with teacherId field
-      const legacyQueries = [ query(chatsRef, where('teacherId', '==', teacherUid)) ];
-      if (teacherDocId !== teacherUid) legacyQueries.push(query(chatsRef, where('teacherId', '==', teacherDocId)));
-      for (const lq of legacyQueries) {
-        const unsub = onSnapshot(lq, async (snapshot) => {
-          for (const d of snapshot.docs) {
-            const data = d.data();
-            if (Array.isArray(data.users)) {
-              // handled by primary, but still ensure admin visibility below
-              const std = await prepareStandard(d);
-              all.set(d.id, std);
-              continue;
-            }
-            let otherUser = { displayName: 'Unknown User' };
-            let otherId;
-            if (data.studentId) {
-              otherId = data.studentId;
-              const sDoc = await getDoc(doc(db, 'Students', data.studentId));
-              if (sDoc.exists()) {
-                const sd = sDoc.data();
-                otherUser = { displayName: sd.name || sd.displayName || 'Student', email: sd.Gmail || sd.email || '' };
-              }
-            }
-            const unread = data.unreadCount && data.unreadCount[userId] ? data.unreadCount[userId] : 0;
-            const usersForItem = Array.from(new Set([
-              userId,
-              otherId,
-              ...(isAdminUser ? ['admin'] : [])
-            ].filter(Boolean)));
-            all.set(d.id, { id: d.id, ...data, users: usersForItem, title: data.name || otherUser.displayName || 'Chat', otherUser, otherParticipantId: otherId, unreadCount: unread });
+      const prepareLegacy = async (d) => {
+        const data = d.data();
+        if (Array.isArray(data.users)) {
+          // handled by primary, but still ensure admin visibility
+          return prepareStandard(d);
+        }
+        let otherUser = { displayName: 'Unknown User' };
+        let otherId;
+        if (data.studentId) {
+          otherId = data.studentId;
+          const sDoc = await getDoc(doc(db, 'Students', data.studentId));
+          if (sDoc.exists()) {
+            const sd = sDoc.data();
+            otherUser = { displayName: sd.name || sd.displayName || 'Student', email: sd.Gmail || sd.email || '' };
           }
-          emitWithDedupe();
-        });
-        unsubscribers.push(unsub);
-      }
+        }
+        const unread = data.unreadCount && data.unreadCount[userId] ? data.unreadCount[userId] : 0;
+        const usersForItem = Array.from(new Set([
+          userId,
+          otherId,
+          ...(isAdminUser ? ['admin'] : [])
+        ].filter(Boolean)));
+        return { id: d.id, ...data, users: usersForItem, title: data.name || otherUser.displayName || 'Chat', otherUser, otherParticipantId: otherId, unreadCount: unread };
+      };
+      listenChats(query(chatsRef, where('teacherId', '==', teacherUid)), prepareLegacy);
+      if (teacherDocId !== teacherUid) listenChats(query(chatsRef, where('teacherId', '==', teacherDocId)), prepareLegacy);
 
       // Chats where users mistakenly contains teacher doc id instead of auth uid
-      const userVariants = [teacherUid, teacherDocId].filter((id, index, arr) => arr.indexOf(id) === index);
+      // (the auth uid itself is already covered by the primary listener)
+      const userVariants = [teacherUid, teacherDocId].filter((id, index, arr) => arr.indexOf(id) === index && id !== userId);
       for (const variant of userVariants) {
-        const qc = query(chatsRef, where('users', 'array-contains', variant));
-        const unsub = onSnapshot(qc, async (snapshot) => {
-          for (const d of snapshot.docs) {
-            all.set(d.id, await prepareStandard(d));
-          }
-          emitWithDedupe();
-        });
-        unsubscribers.push(unsub);
+        listenChats(query(chatsRef, where('users', 'array-contains', variant)));
       }
     };
 
@@ -392,8 +434,8 @@ export const getUserChats = (userId, callback, currentUserEmail) => {
     // Student backfill: ensure chats exist for assignments where this user is the student
     const startStudentBackfill = async () => {
       const studentVariants = await resolveStudentVariants(userId, currentUserEmail);
-      const subs = [];
       for (const studentIdVariant of studentVariants) {
+        if (stopped) return;
         // Subscribe to assignments to ensure chat docs exist
         const qa = query(collection(db, 'chatAssignments'), where('studentId', '==', studentIdVariant));
         const unsubAssign = onSnapshot(qa, async (snapshot) => {
@@ -401,7 +443,7 @@ export const getUserChats = (userId, callback, currentUserEmail) => {
             const a = d.data();
             const teacherUid = await resolveTeacherUid(a.teacherId);
             if (!teacherUid || !a.studentId) continue;
-            
+
             // If chat doesn't exist, create it
             if (!a.chatId) {
               const chatId = await createChatDocument(a.studentId, teacherUid, a.course || '');
@@ -412,31 +454,26 @@ export const getUserChats = (userId, callback, currentUserEmail) => {
             }
           }
         });
-        subs.push(unsubAssign);
+        track(unsubAssign);
 
-        // Subscribe to chats where users contains any student id variant
-        const qc = query(chatsRef, where('users', 'array-contains', studentIdVariant));
-        const unsubChats = onSnapshot(qc, async (snapshot) => {
-          for (const d of snapshot.docs) {
-            all.set(d.id, await prepareStandard(d));
-          }
-          emitWithDedupe();
-        });
-        subs.push(unsubChats);
+        // Subscribe to chats where users contains a student id variant
+        // (the auth uid itself is already covered by the primary listener)
+        if (studentIdVariant !== userId) {
+          listenChats(query(chatsRef, where('users', 'array-contains', studentIdVariant)));
+        }
       }
-      unsubscribers.push(...subs);
     };
 
     // Admin backfill: ensure all assignment chats exist
     const startAdminBackfill = async () => {
-      if (!isAdminUser) return;
+      if (!isAdminUser || stopped) return;
       const qa = query(collection(db, 'chatAssignments'));
       const unsub = onSnapshot(qa, async (snapshot) => {
         for (const d of snapshot.docs) {
           const a = d.data();
           const teacherUid = await resolveTeacherUid(a.teacherId);
           if (!teacherUid || !a.studentId) continue;
-          
+
           // If chat doesn't exist, create it
           if (!a.chatId) {
             const chatId = await createChatDocument(a.studentId, teacherUid, a.course || '');
@@ -447,7 +484,7 @@ export const getUserChats = (userId, callback, currentUserEmail) => {
           }
         }
       });
-      unsubscribers.push(unsub);
+      track(unsub);
     };
 
     // Start the admin role check and then initialize all subscriptions
@@ -455,45 +492,33 @@ export const getUserChats = (userId, callback, currentUserEmail) => {
       await checkAdminRole();
 
       // Primary subscription: where users contains current user
-      const primaryQuery = query(chatsRef, where('users', 'array-contains', userId));
-      const primaryUnsub = onSnapshot(primaryQuery, async (snapshot) => {
-        // Remove previous standard entries before re-adding
-        for (const [id, item] of Array.from(all.entries())) {
-          if (Array.isArray(item.users)) all.delete(id);
-        }
-        for (const docSnapshot of snapshot.docs) {
-          all.set(docSnapshot.id, await prepareStandard(docSnapshot));
-        }
-        emitWithDedupe();
-      });
-      unsubscribers.push(primaryUnsub);
+      listenChats(query(chatsRef, where('users', 'array-contains', userId)));
 
       // If admin, subscribe to ALL chats using auto-generated IDs
       if (isAdminUser) {
-        const adminUnsub = onSnapshot(query(chatsRef), async (snapshot) => {
-          for (const docSnapshot of snapshot.docs) {
-            all.set(docSnapshot.id, await prepareStandard(docSnapshot));
-          }
-          emitWithDedupe();
-        });
-        unsubscribers.push(adminUnsub);
+        listenChats(query(chatsRef));
       }
 
-      // Start teacher fallback if user might be a teacher
-      startTeacherFallback();
-
-      // Start student and admin backfills
-      startStudentBackfill();
-      startAdminBackfill();
+      // Teacher fallback, student and admin backfills. Wait for them to register their
+      // listeners so "synced" isn't reported before every listener exists.
+      await Promise.all([
+        startTeacherFallback(),
+        startStudentBackfill(),
+        startAdminBackfill(),
+      ].map(p => p.catch(() => { /* a failed fallback must not block the list */ })));
     };
 
-    // Initialize chats and return cleanup function
-    initializeChats().catch(error => {
-      // Error initializing chats
-    });
+    // Initialize chats; whatever happens, report once setup is over so the UI stops waiting
+    initializeChats()
+      .catch(() => { /* Error initializing chats */ })
+      .finally(() => {
+        setupDone = true;
+        emitWithDedupe();
+      });
 
     // Return cleanup function that unsubscribes all listeners
     return () => {
+      stopped = true;
       unsubscribers.forEach(unsub => unsub());
     };
   } catch (error) {

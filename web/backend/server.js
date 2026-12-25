@@ -897,6 +897,11 @@ app.post('/api/users/push-token', verifyAuth, async (req, res) => {
       return res.status(404).json({ error: 'User not found in any collection' });
     }
 
+    // A device token belongs to exactly one account at a time. Detach it from any
+    // other user first, so a phone previously logged in as someone else (e.g. an admin)
+    // stops receiving that account's notifications.
+    await removePushTokenFromAllUsers(pushToken, docRef.path);
+
     // Use Firestore arrayUnion to store multiple tokens (e.g., if user has phone & tablet)
     await docRef.update({
       pushTokens: admin.firestore.FieldValue.arrayUnion(pushToken)
@@ -909,6 +914,41 @@ app.post('/api/users/push-token', verifyAuth, async (req, res) => {
     res.status(500).json({ error: 'Failed to save push token' });
   }
 });
+
+// Called by the mobile app on logout so the device stops receiving this account's pushes.
+app.post('/api/users/push-token/remove', verifyAuth, async (req, res) => {
+  try {
+    const { pushToken } = req.body;
+    if (!pushToken) {
+      return res.status(400).json({ error: 'Missing push token' });
+    }
+    const removed = await removePushTokenFromAllUsers(pushToken);
+    console.log(`[PushToken] Removed push token from ${removed} user doc(s) on logout`);
+    res.json({ success: true, removed });
+  } catch (error) {
+    console.error('Error removing push token:', error);
+    res.status(500).json({ error: 'Failed to remove push token' });
+  }
+});
+
+/**
+ * Remove a push token from every Admin/Teacher/Students doc that holds it,
+ * optionally keeping it on the doc at `keepPath`. Returns how many docs changed.
+ */
+async function removePushTokenFromAllUsers(pushToken, keepPath = null) {
+  let removed = 0;
+  for (const collectionName of ['Admin', 'Teacher', 'Students']) {
+    const snap = await adminDb.collection(collectionName)
+      .where('pushTokens', 'array-contains', pushToken)
+      .get();
+    for (const d of snap.docs) {
+      if (keepPath && d.ref.path === keepPath) continue;
+      await d.ref.update({ pushTokens: FieldValue.arrayRemove(pushToken) });
+      removed++;
+    }
+  }
+  return removed;
+}
 
 // ===========================================
 // Payment Status Automation
@@ -1036,10 +1076,18 @@ async function paymentReminderCheck() {
 }
 
 // Run payment automation on startup and at intervals
-monthlyPaymentReset();
-paymentReminderCheck();
-setInterval(monthlyPaymentReset, 60 * 60 * 1000); // Every hour
-setInterval(paymentReminderCheck, 6 * 60 * 60 * 1000); // Every 6 hours
+// LOCAL_DEV=true turns off every background job (payment reset/reminders, Zoom sync,
+// push listeners) so a local server using the live Firebase project doesn't write to
+// live data or send duplicate push notifications to real users. Never set it on Render.
+const LOCAL_DEV = process.env.LOCAL_DEV === 'true';
+if (LOCAL_DEV) {
+  console.log('[LOCAL_DEV] Background jobs disabled (payments, Zoom, push listeners)');
+} else {
+  monthlyPaymentReset();
+  paymentReminderCheck();
+  setInterval(monthlyPaymentReset, 60 * 60 * 1000); // Every hour
+  setInterval(paymentReminderCheck, 6 * 60 * 60 * 1000); // Every 6 hours
+}
 
 function startZoomAutomation() {
   try {
@@ -1206,7 +1254,7 @@ function startZoomAutomation() {
 }
 
 // Start automation when server starts
-startZoomAutomation();
+if (!LOCAL_DEV) startZoomAutomation();
 
 // ===========================================
 // Real-time Chat Push Notifications
@@ -1230,38 +1278,111 @@ async function sendPushToUser(email, role, title, body, data = {}) {
       return;
     }
 
-    const userData = userSnap.docs[0].data();
-    const pushTokens = Array.isArray(userData.pushTokens) ? userData.pushTokens : [];
+    const userDoc = userSnap.docs[0];
+    const pushTokens = Array.isArray(userDoc.data().pushTokens) ? userDoc.data().pushTokens : [];
     if (pushTokens.length === 0) {
       console.log(`[ChatNotify] User ${email} has no push tokens registered`);
       return;
     }
 
-    const messages = pushTokens
-      .filter(t => {
-        const valid = Expo.isExpoPushToken(t);
-        if (!valid) console.log(`[ChatNotify] Invalid Expo push token: ${t}`);
-        return valid;
-      })
-      .map(to => ({ to, sound: 'default', title, body, data }));
-
-    if (messages.length === 0) {
-      console.log(`[ChatNotify] No valid Expo tokens for ${email}`);
-      return;
-    }
-
-    console.log(`[ChatNotify] Sending ${messages.length} push notification(s) to ${email}: "${title}" — "${body}"`);
-    const chunks = expo.chunkPushNotifications(messages);
-    for (const chunk of chunks) {
-      try {
-        const tickets = await expo.sendPushNotificationsAsync(chunk);
-        console.log(`[ChatNotify] Push tickets for ${email}:`, JSON.stringify(tickets));
-      } catch (err) {
-        console.error('[ChatNotify] Error sending chunk:', err.message);
-      }
-    }
+    console.log(`[ChatNotify] Sending push to ${email}: "${title}" — "${body}"`);
+    await deliverPush(
+      pushTokens.map(token => ({ token, ref: userDoc.ref })),
+      title, body, data, email
+    );
   } catch (err) {
     console.error('[ChatNotify] sendPushToUser error:', err.message);
+  }
+}
+
+/**
+ * Send one push to many devices. `targets` is [{ token, ref }] where `ref` is the
+ * user doc holding the token. Duplicate tokens are sent once, and tokens Expo reports
+ * as DeviceNotRegistered (app uninstalled) are removed from their user doc.
+ */
+async function deliverPush(targets, title, body, data = {}, logLabel = '') {
+  const seen = new Set();
+  const valid = [];
+  for (const t of targets) {
+    if (!t.token || seen.has(t.token)) continue;
+    seen.add(t.token);
+    if (!Expo.isExpoPushToken(t.token)) {
+      console.log(`[ChatNotify] Invalid Expo push token skipped: ${t.token}`);
+      continue;
+    }
+    valid.push(t);
+  }
+  if (valid.length === 0) return;
+
+  // Build chunks ourselves so each ticket can be matched back to its token.
+  const CHUNK = 100; // Expo's per-request limit
+  for (let i = 0; i < valid.length; i += CHUNK) {
+    const slice = valid.slice(i, i + CHUNK);
+    const messages = slice.map(t => ({ to: t.token, sound: 'default', title, body, data }));
+    try {
+      const tickets = await expo.sendPushNotificationsAsync(messages);
+      tickets.forEach((ticket, idx) => {
+        if (ticket.status === 'error') {
+          console.error(`[ChatNotify] Push error${logLabel ? ` for ${logLabel}` : ''}: ${ticket.message}`);
+          if (ticket.details?.error === 'DeviceNotRegistered' && slice[idx]?.ref) {
+            slice[idx].ref.update({ pushTokens: FieldValue.arrayRemove(slice[idx].token) })
+              .catch(() => { /* ignore */ });
+          }
+        }
+      });
+    } catch (err) {
+      console.error('[ChatNotify] Error sending chunk:', err.message);
+    }
+  }
+}
+
+function messagePreview(msg) {
+  if (msg.text) return msg.text;
+  if (msg.messageType === 'voice') return '🎤 Voice message';
+  if (msg.messageType === 'image') return '📷 Photo';
+  return '📎 Attachment';
+}
+
+// Cache uid -> email lookups from Firebase Auth (sender ids are auth uids).
+const authEmailCache = new Map();
+async function getAuthEmail(uid) {
+  if (!uid || uid === 'admin') return '';
+  if (authEmailCache.has(uid)) return authEmailCache.get(uid);
+  let email = '';
+  try {
+    const rec = await admin.auth().getUser(uid);
+    email = (rec.email || '').toLowerCase();
+  } catch { /* not an auth uid */ }
+  authEmailCache.set(uid, email);
+  return email;
+}
+
+/**
+ * Notify each recipient id once. Recipients are stored under different ids for the
+ * same person (auth uid, Firestore doc id, email), so we resolve every id to an email,
+ * skip the sender's own email, and never push the same person twice.
+ */
+async function notifyRecipients(recipientIds, senderId, title, body, data, logTag) {
+  const senderEmail = (await getAuthEmail(senderId))
+    || (await resolveUserEmailAndRole(senderId))?.email
+    || '';
+  const notified = new Set(senderEmail ? [senderEmail] : []);
+
+  for (const recipientId of recipientIds) {
+    if (!recipientId || recipientId === 'admin' || recipientId === senderId) continue;
+    try {
+      const userInfo = await resolveUserEmailAndRole(String(recipientId))
+        || { email: String(recipientId).includes('@') ? String(recipientId).toLowerCase() : null, role: 'student' };
+      if (!userInfo?.email) {
+        console.log(`[${logTag}] Could not resolve user: ${recipientId}`);
+        continue;
+      }
+      if (notified.has(userInfo.email)) continue; // sender, or already notified under another id
+      notified.add(userInfo.email);
+      await sendPushToUser(userInfo.email, userInfo.role, title, body, data);
+    } catch (e) {
+      console.error(`[${logTag}] Error notifying user ${recipientId}:`, e.message);
+    }
   }
 }
 
@@ -1388,7 +1509,6 @@ function startChatNotificationListeners() {
     attachedChatListeners.add(chatId);
 
     adminDb.collection('chats').doc(chatId).collection('messages')
-      .where('timestamp', '>=', new Date(serverStartTime))
       .onSnapshot((msgSnap) => {
         msgSnap.docChanges().forEach(async (msgChange) => {
           if (msgChange.type !== 'added') return;
@@ -1407,47 +1527,20 @@ function startChatNotificationListeners() {
 
           console.log(`[ChatNotify] New message in chat ${chatId} from ${msg.senderId}. Participants: ${users.join(', ')}`);
 
-          // Notify administrators about this message
-          try {
-            const senderInfo = await resolveUserDetail(msg.senderId) || { name: msg.senderName || 'Someone', role: msg.senderRole || 'user' };
-            const recipients = [];
-            for (const uId of users) {
-              if (uId !== msg.senderId) {
-                const uInfo = await resolveUserDetail(uId);
-                if (uInfo) recipients.push(uInfo);
-              }
-            }
-            const senderName = senderInfo.name;
-            const recipientNames = recipients.map(r => r.name).join(', ') || 'Someone';
-            const adminTitle = `💬 Chat: ${senderName} ➜ ${recipientNames}`;
-            const previewText = msg.text
-              || (msg.messageType === 'voice' ? '🎤 Voice message' : '📎 Attachment');
+          const senderName = msg.senderName || 'Someone';
+          const previewText = messagePreview(msg);
+          const data = { chatId, type: 'private_message' };
 
-            await sendPushToAdmins(msg.senderId, senderName, adminTitle, previewText, { chatId, type: 'private_message' });
-          } catch (adminErr) {
-            console.error('[ChatNotify] Admin private message notification error:', adminErr.message);
-          }
+          // Student/teacher participants (deduped, sender excluded).
+          // Admins are NOT notified about other people's conversations.
+          await notifyRecipients(users, msg.senderId, senderName, previewText, data, 'ChatNotify');
 
-          for (const userId of users) {
-            if (userId === msg.senderId || userId === 'admin') continue;
-            try {
-              const userInfo = await resolveUserEmailAndRole(userId);
-              if (!userInfo?.email) {
-                console.log(`[ChatNotify] Could not resolve user: ${userId}`);
-                continue;
-              }
-
-              const senderName = msg.senderName || 'Someone';
-              const previewText = msg.text
-                || (msg.messageType === 'voice' ? '🎤 Voice message' : '📎 Attachment');
-
-              await sendPushToUser(
-                userInfo.email, userInfo.role,
-                senderName, previewText,
-                { chatId, type: 'private_message' }
-              );
-            } catch (e) {
-              console.error(`[ChatNotify] Error notifying user ${userId}:`, e.message);
+          // "Contact Admin" chats are addressed to the admin, so admins still get those.
+          const isDirectAdminChat = chatData.teacherId === 'admin' || chatData.studentId === 'admin';
+          if (isDirectAdminChat && msg.senderRole !== 'admin') {
+            const senderInfo = await resolveUserDetail(msg.senderId);
+            if (senderInfo?.role !== 'admin') {
+              await sendPushToAdmins(msg.senderId, senderName, `💬 ${senderInfo?.name || senderName}`, previewText, data);
             }
           }
         });
@@ -1461,7 +1554,6 @@ function startChatNotificationListeners() {
     attachedBatchListeners.add(batchId);
 
     adminDb.collection('batches').doc(batchId).collection('messages')
-      .where('timestamp', '>=', new Date(serverStartTime))
       .onSnapshot((msgSnap) => {
         msgSnap.docChanges().forEach(async (msgChange) => {
           if (msgChange.type !== 'added') return;
@@ -1486,44 +1578,15 @@ function startChatNotificationListeners() {
 
           console.log(`[ChatNotify] New message in batch ${batchId} (${batchData.batchName}) from ${msg.senderId}. Recipients: ${allRecipients.length}`);
 
-          // Notify administrators about this batch message
-          try {
-            const senderInfo = await resolveUserDetail(msg.senderId) || { name: msg.senderName || 'Someone', role: msg.senderRole || 'user' };
-            const senderName = senderInfo.name;
-            const batchName = batchData.batchName || 'Batch';
-            const adminTitle = `👥 ${batchName}: ${senderName}`;
-            const previewText = msg.text
-              || (msg.messageType === 'voice' ? '🎤 Voice message' : '📎 Attachment');
-
-            await sendPushToAdmins(msg.senderId, senderName, adminTitle, previewText, { batchId, type: 'batch_message' });
-          } catch (adminErr) {
-            console.error('[ChatNotify] Admin batch message notification error:', adminErr.message);
-          }
-
-          for (const recipientId of allRecipients) {
-            if (recipientId === msg.senderId) continue;
-            try {
-              const userInfo = await resolveUserEmailAndRole(recipientId)
-                || { email: recipientId.includes('@') ? recipientId : null, role: 'student' };
-              if (!userInfo?.email) {
-                console.log(`[ChatNotify] Could not resolve batch user: ${recipientId}`);
-                continue;
-              }
-
-              const senderName = msg.senderName || 'Teacher';
-              const previewText = msg.text
-                || (msg.messageType === 'voice' ? '🎤 Voice message' : '📎 Attachment');
-
-              await sendPushToUser(
-                userInfo.email, userInfo.role,
-                `${batchData.batchName || 'Batch'}: ${senderName}`,
-                previewText,
-                { batchId, type: 'batch_message' }
-              );
-            } catch (e) {
-              console.error(`[ChatNotify] Error notifying batch user ${recipientId}:`, e.message);
-            }
-          }
+          // Students + teacher of this batch only (deduped, sender excluded). No admin monitoring pushes.
+          await notifyRecipients(
+            allRecipients,
+            msg.senderId,
+            `${batchData.batchName || 'Batch'}: ${msg.senderName || 'Teacher'}`,
+            messagePreview(msg),
+            { batchId, type: 'batch_message' },
+            'ChatNotify'
+          );
         });
       }, (err) => console.error(`[ChatNotify] Batch ${batchId} msg listener error:`, err.message));
   }
@@ -1576,10 +1639,59 @@ function startChatNotificationListeners() {
     });
   }, (err) => console.error('[GeneralNotify] notifications onSnapshot error:', err.message));
 
+  // Community announcements → push to the channel's audience.
+  // Mobile uses three channel collections; the web app uses the legacy `communityAnnouncements`
+  // collection, which every student and teacher sees.
+  const isActiveStudent = (d) => String(d.data().status || '').toLowerCase() === 'active';
+  const announcementAudiences = [
+    { collection: 'communityAnnouncements_teachers', label: 'Teachers', sources: [{ col: 'Teacher' }] },
+    { collection: 'communityAnnouncements_activeStudents', label: 'Active Students', sources: [{ col: 'Students', filter: isActiveStudent }] },
+    { collection: 'communityAnnouncements_allStudents', label: 'All Students', sources: [{ col: 'Students' }] },
+    { collection: 'communityAnnouncements', label: 'Community', sources: [{ col: 'Teacher' }, { col: 'Students' }] },
+  ];
+
+  for (const audience of announcementAudiences) {
+    adminDb.collection(audience.collection).onSnapshot((snap) => {
+      snap.docChanges().forEach(async (change) => {
+        if (change.type !== 'added') return;
+        const ann = change.doc.data();
+        const annTime = ann.timestamp?.toDate?.()?.getTime() || 0;
+        if (annTime < serverStartTime) return;
+
+        try {
+          const senderEmail = await getAuthEmail(ann.senderId);
+          const targets = [];
+          for (const { col, filter } of audience.sources) {
+            const usersSnap = await adminDb.collection(col).get();
+            for (const d of usersSnap.docs) {
+              if (filter && !filter(d)) continue;
+              const u = d.data();
+              const email = String(u.Gmail || u.email || '').toLowerCase();
+              if ((ann.senderId && u.uid === ann.senderId) || (senderEmail && email === senderEmail)) continue;
+              for (const token of (Array.isArray(u.pushTokens) ? u.pushTokens : [])) {
+                targets.push({ token, ref: d.ref });
+              }
+            }
+          }
+          console.log(`[AnnounceNotify] "${audience.label}" announcement → ${targets.length} device(s)`);
+          await deliverPush(
+            targets,
+            `📢 ${audience.label}: ${ann.senderName || 'Admin'}`,
+            ann.text || 'New announcement',
+            { type: 'announcement', channel: ann.channel || audience.collection },
+            audience.label
+          );
+        } catch (e) {
+          console.error(`[AnnounceNotify] Error for ${audience.collection}:`, e.message);
+        }
+      });
+    }, (err) => console.error(`[AnnounceNotify] ${audience.collection} onSnapshot error:`, err.message));
+  }
+
   console.log('[ChatNotify] Listeners started.');
 }
 
-startChatNotificationListeners();
+if (!LOCAL_DEV) startChatNotificationListeners();
 
 
 // Global Error Handler
